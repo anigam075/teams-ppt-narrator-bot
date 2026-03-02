@@ -4,6 +4,13 @@ import time
 import re
 import os
 import json
+import shutil
+import subprocess
+import zipfile
+import xml.etree.ElementTree as ET
+import sys
+from azure_llm import generate_narration
+from azure_tts import text_to_wav
 
 def _normalize_msg(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").strip().lower())
@@ -11,6 +18,218 @@ def _normalize_msg(s: str) -> str:
 def load_config():
     with open("config.json", "r", encoding="utf-8") as f:
         return json.load(f)
+
+# New code added v1.4
+def get_attachments_dir() -> str:
+    try:
+        cfg = load_config()
+        return cfg.get("attachments_dir", "attachments")
+    except Exception:
+        return "attachments"
+
+def extract_text_from_pptx(pptx_path: str) -> str:
+    ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    chunks = []
+    with zipfile.ZipFile(pptx_path, "r") as zf:
+        slide_names = [n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")]
+        slide_names.sort(key=lambda n: int(re.search(r"slide(\d+)\.xml$", n).group(1)) if re.search(r"slide(\d+)\.xml$", n) else 10**9)
+        for idx, name in enumerate(slide_names, start=1):
+            try:
+                root = ET.fromstring(zf.read(name))
+                texts = [t.text.strip() for t in root.findall(".//a:t", ns) if t.text and t.text.strip()]
+                if texts:
+                    chunks.append(f"Slide {idx}:\n" + "\n".join(texts))
+            except Exception:
+                continue
+    return "\n\n".join(chunks).strip()
+
+def find_latest_downloaded_ppt(timeout_seconds: int = 20) -> str | None:
+    attachments_dir = get_attachments_dir()
+    end = time.time() + timeout_seconds
+    while time.time() < end:
+        if os.path.isdir(attachments_dir):
+            files = []
+            for name in os.listdir(attachments_dir):
+                lower = name.lower()
+                if lower.endswith(".ppt") or lower.endswith(".pptx"):
+                    full = os.path.join(attachments_dir, name)
+                    if os.path.isfile(full):
+                        files.append(full)
+            if files:
+                files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+                return files[0]
+        time.sleep(1)
+    return None
+
+def parse_ppt_and_generate_narration_audio(downloaded_path: str | None = None):
+    target = downloaded_path or find_latest_downloaded_ppt(timeout_seconds=20)
+    if not target:
+        print("No downloaded PPT/PPTX found for parsing.")
+        return
+    print(f"Detected downloaded file for parsing: {target}")
+    # New code added v1.5
+    if target.lower().endswith(".ppt"):
+        converted = convert_ppt_to_pptx(target)
+        if not converted:
+            print("Could not convert .ppt to .pptx in v1.5. Skipping parse/audio.")
+            return
+        print(f"Using converted PPTX: {converted}")
+        target = converted
+    # new code added end v1.5
+    if target.lower().endswith(".ppt"):
+        print("Legacy .ppt parsing is not supported in v1.4. Please upload .pptx.")
+        return
+    try:
+        slide_text = extract_text_from_pptx(target)
+    except Exception as e:
+        print(f"Failed to parse PPTX: {e}")
+        return
+    if not slide_text:
+        print("No readable slide text found in PPTX.")
+        return
+    print("Sending parsed PPT text to Azure OpenAI...")
+    try:
+        narration = generate_narration(slide_text)
+    except Exception as e:
+        print(f"LLM narration generation failed: {e}")
+        return
+    attachments_dir = get_attachments_dir()
+    os.makedirs(attachments_dir, exist_ok=True)
+    base_name = os.path.splitext(os.path.basename(target))[0]
+    narration_path = os.path.join(attachments_dir, f"{base_name}_narration.txt")
+    audio_path = os.path.join(attachments_dir, f"{base_name}_narration.wav")
+    try:
+        with open(narration_path, "w", encoding="utf-8") as f:
+            f.write(narration)
+    except Exception as e:
+        print(f"Failed to save narration text: {e}")
+        return
+    print(f"Narration text saved: {narration_path}")
+    print("Generating narration audio using Azure Speech...")
+    try:
+        text_to_wav(narration, audio_path)
+    except Exception as e:
+        print(f"Audio generation failed: {e}")
+        return
+    print(f"Narration audio saved: {audio_path}")
+    # New code added v1.7
+    play_wav_file(audio_path)
+    # new code added end v1.7
+# new code added end v1.4
+
+# New code added v1.5
+def convert_ppt_to_pptx(ppt_path: str) -> str | None:
+    if not ppt_path.lower().endswith(".ppt"):
+        return ppt_path
+
+    out_path = os.path.splitext(ppt_path)[0] + ".pptx"
+    ppt_abs = os.path.abspath(ppt_path)
+    out_abs = os.path.abspath(out_path)
+
+    # 1) Try Microsoft PowerPoint COM automation (Windows + Office installed).
+    try:
+        import win32com.client  # type: ignore
+        app = win32com.client.Dispatch("PowerPoint.Application")
+        app.Visible = 1
+        pres = None
+        try:
+            pres = app.Presentations.Open(ppt_abs, WithWindow=False)
+            pres.SaveAs(out_abs, 24)  # 24 = ppSaveAsOpenXMLPresentation (.pptx)
+        finally:
+            if pres is not None:
+                try:
+                    pres.Close()
+                except Exception:
+                    pass
+            try:
+                app.Quit()
+            except Exception:
+                pass
+        if os.path.exists(out_abs):
+            print(f"Converted .ppt to .pptx via PowerPoint COM: {out_abs}")
+            return out_abs
+    except Exception as e:
+        print(f"PowerPoint COM conversion failed: {e}")
+
+    # 2) Try LibreOffice headless conversion.
+    try:
+        soffice = shutil.which("soffice")
+        if not soffice:
+            default_soffice = r"C:\Program Files\LibreOffice\program\soffice.exe"
+            if os.path.exists(default_soffice):
+                soffice = default_soffice
+        if soffice:
+            out_dir = os.path.dirname(out_abs) or "."
+            cmd = [soffice, "--headless", "--convert-to", "pptx", "--outdir", out_dir, ppt_abs]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if result.returncode == 0 and os.path.exists(out_abs):
+                print(f"Converted .ppt to .pptx via LibreOffice: {out_abs}")
+                return out_abs
+            print(f"LibreOffice conversion failed. rc={result.returncode}, stderr={result.stderr.strip()}")
+        else:
+            print("LibreOffice not found for .ppt conversion.")
+    except Exception as e:
+        print(f"LibreOffice conversion error: {e}")
+
+    return None
+# new code added end v1.5
+
+# New code added v1.7
+def play_wav_file(wav_path: str):
+    if not os.path.isfile(wav_path):
+        print(f"Playback skipped. WAV not found: {wav_path}")
+        return
+    if not wav_path.lower().endswith(".wav"):
+        print(f"Playback skipped. File is not WAV: {wav_path}")
+        return
+    if sys.platform != "win32":
+        print("Playback skipped. v1.7 playback currently supports Windows only.")
+        return
+    try:
+        # Prefer device-targeted playback so audio is forced into VB-CABLE.
+        import sounddevice as sd
+        import soundfile as sf
+
+        try:
+            cfg = load_config()
+            preferred_name = (cfg.get("vb_cable_playback_device") or "CABLE Input").strip()
+        except Exception:
+            preferred_name = "CABLE Input"
+
+        devices = sd.query_devices()
+        out_index = None
+        pref = preferred_name.lower()
+        for idx, dev in enumerate(devices):
+            name = str(dev.get("name", ""))
+            if int(dev.get("max_output_channels", 0)) > 0 and pref in name.lower():
+                out_index = idx
+                break
+        if out_index is None:
+            for idx, dev in enumerate(devices):
+                name = str(dev.get("name", "")).lower()
+                if int(dev.get("max_output_channels", 0)) > 0 and ("cable input" in name or "vb-audio" in name):
+                    out_index = idx
+                    break
+
+        if out_index is None:
+            print("VB-CABLE playback device not found. Install/check VB-CABLE or set vb_cable_playback_device in config.")
+            return
+
+        data, sr = sf.read(wav_path, dtype="float32", always_2d=True)
+        print(f"Playing narration audio on device index {out_index}: {devices[out_index].get('name')}")
+        sd.play(data, sr, device=out_index, blocking=True)
+        sd.stop()
+        print("Narration audio playback completed on VB-CABLE.")
+    except Exception as e:
+        # Fallback to default playback path if sounddevice/soundfile is unavailable.
+        try:
+            import winsound
+            print(f"Device-targeted playback failed ({e}). Falling back to default playback.")
+            winsound.PlaySound(wav_path, winsound.SND_FILENAME)
+            print("Narration audio playback completed (default device fallback).")
+        except Exception as e2:
+            print(f"WAV playback failed: {e2}")
+# new code added end v1.7
 
 def download_uploaded_attachment_via_menu(page, save_as: str = "input.pptx"):
     """
@@ -83,11 +302,9 @@ def download_uploaded_attachment_via_menu(page, save_as: str = "input.pptx"):
                 final_name = suggested
 
             # New code added v1.2
-            try:
-                cfg = load_config()
-                attachments_dir = cfg.get("attachments_dir", "attachments")
-            except Exception:
-                attachments_dir = "attachments"
+            # New code added v1.4
+            attachments_dir = get_attachments_dir()
+            # new code added end v1.4
             os.makedirs(attachments_dir, exist_ok=True)
             final_path = os.path.join(attachments_dir, final_name)
             download.save_as(final_path)
@@ -95,7 +312,9 @@ def download_uploaded_attachment_via_menu(page, save_as: str = "input.pptx"):
             # new code added end v1.2
 
             clicked = True
-            break
+            # New code added v1.4
+            return final_path
+            # new code added end v1.4
         except Exception as e:
             last_err = e
             continue
@@ -220,10 +439,29 @@ def wait_for_start_ppt(page, timeout_seconds: int = 600):
         "div[dir='auto']",
         "span",
     ]
-    try:
-        page.locator(wrapper_sel).first.wait_for(timeout=15000)
-    except Exception:
-        raise TimeoutError("No chat messages found (message-wrapper not present). Is meeting chat open?")
+    # New code added v1.3
+    chat_input_selectors = [
+        "div[contenteditable='true'][role='textbox']",
+        "textarea",
+        "[data-tid='ckeditor']",
+    ]
+    chat_ready = False
+    for csel in chat_input_selectors:
+        try:
+            if page.locator(csel).first.is_visible(timeout=3000):
+                chat_ready = True
+                break
+        except Exception:
+            pass
+    if not chat_ready:
+        try:
+            page.locator(wrapper_sel).first.wait_for(timeout=15000)
+            chat_ready = True
+        except Exception:
+            pass
+    if not chat_ready:
+        raise TimeoutError("Meeting chat UI not ready (no chat input/message list found).")
+    # new code added end v1.3
 
     while time.time() - start < timeout_seconds:
         msg_text = None
@@ -231,6 +469,11 @@ def wait_for_start_ppt(page, timeout_seconds: int = 600):
         try:
             wrappers = page.locator(wrapper_sel)
             cnt = wrappers.count()
+            # New code added v1.3
+            if cnt == 0:
+                page.wait_for_timeout(1200)
+                continue
+            # new code added end v1.3
             if cnt > 0:
                 last = wrappers.nth(cnt - 1)
                 for inner in inner_text_selectors:
@@ -260,9 +503,20 @@ def wait_for_start_ppt(page, timeout_seconds: int = 600):
                 ppt_info = wait_for_ppt_upload(page, timeout_seconds=900)
                 print("PPT info:", ppt_info)
                 # For uploads, always try the menu-download approach first (your proven UI path)
+                # New code added v1.4
+                downloaded_path = None
+                # new code added end v1.4
                 if ppt_info.get("type") in ("attachment", "attachment_button", "attachment_click"):
-                    download_uploaded_attachment_via_menu(page, save_as="input.pptx")
+                    # New code added v1.4
+                    downloaded_path = download_uploaded_attachment_via_menu(page, save_as="input.pptx")
+                    # new code added end v1.4
                 print("Attachment download flow triggered. Now we will detect the downloaded file next step.")
+                # New code added v1.4
+                if downloaded_path:
+                    parse_ppt_and_generate_narration_audio(downloaded_path)
+                else:
+                    print("Skipping parse/audio step because no new attachment was downloaded.")
+                # new code added end v1.4
                 input("Press ENTER to proceed...")
                 return True
             lines = [l.strip() for l in msg_text.splitlines() if l.strip()]
@@ -273,9 +527,20 @@ def wait_for_start_ppt(page, timeout_seconds: int = 600):
                     ppt_info = wait_for_ppt_upload(page, timeout_seconds=900)
                     print("PPT info:", ppt_info)
 # For uploads, always try the menu-download approach first (your proven UI path)
+                    # New code added v1.4
+                    downloaded_path = None
+                    # new code added end v1.4
                     if ppt_info.get("type") in ("attachment", "attachment_button", "attachment_click"):
-                        download_uploaded_attachment_via_menu(page, save_as="input.pptx")
+                        # New code added v1.4
+                        downloaded_path = download_uploaded_attachment_via_menu(page, save_as="input.pptx")
+                        # new code added end v1.4
                     print("Attachment download flow triggered. Now we will detect the downloaded file next step.")
+                    # New code added v1.4
+                    if downloaded_path:
+                        parse_ppt_and_generate_narration_audio(downloaded_path)
+                    else:
+                        print("Skipping parse/audio step because no new attachment was downloaded.")
+                    # new code added end v1.4
                     input("Press ENTER to proceed...")
                     return True
         page.wait_for_timeout(1200)
